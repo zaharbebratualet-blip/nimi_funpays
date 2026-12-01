@@ -1,0 +1,4 @@
+Flask==3.1.2
+waitress==3.0.2
+urllib3==1.26.20
+FunPayAPI @ git+https://github.com/LIMBODS/FunPayAPI.git@adb6848bb015a1aabfa0e87b79f5a54cebbcc663

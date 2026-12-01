@@ -1,0 +1,192 @@
+"""Single-process seller worker. Never run multiple copies against this account."""
+import json
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
+
+import requests
+from flask import Flask, jsonify
+from waitress import serve
+from FunPayAPI import Account, enums
+
+log = logging.getLogger("nimi")
+app = Flask(__name__)
+state = {"last_success": 0.0}
+
+
+@dataclass
+class Config:
+    golden: str
+    sb_url: str
+    sb_key: str
+    download: str
+    title: str
+    category: int
+    dry: bool
+    skipped: set
+    interval: int
+
+    @classmethod
+    def load(cls):
+        dry = os.getenv("DRY_RUN", "true").lower() != "false"
+        cfg = cls(
+            os.environ["FUNPAY_GOLDEN_KEY"].strip(),
+            os.getenv("SUPABASE_URL", "").rstrip("/"),
+            os.getenv("SUPABASE_SERVICE_KEY", ""),
+            os.getenv("DOWNLOAD_URL", ""),
+            os.getenv("FUNPAY_TITLE", "").strip(),
+            int(os.getenv("FUNPAY_SUBCATEGORY_ID") or "0"), dry,
+            {s.strip().lstrip("#") for s in os.getenv("SKIP_ORDER_IDS", "").split(",") if s.strip()},
+            max(30, int(os.getenv("POLL_SECONDS", "60"))),
+        )
+        if not cfg.golden:
+            raise ValueError("FUNPAY_GOLDEN_KEY missing")
+        if not dry:
+            if not all([cfg.title, cfg.category > 0, cfg.sb_key, cfg.sb_url, cfg.download]):
+                raise ValueError("Live configuration incomplete")
+            if urlsplit(cfg.sb_url).scheme != "https" or urlsplit(cfg.download).scheme != "https":
+                raise ValueError("HTTPS URLs required")
+            if cfg.sb_key.startswith(("sb_publishable_", "sb_anon_")):
+                raise ValueError("A server secret/service_role key is required")
+            if os.getenv("LIVE_STOCK_CONFIRMED") != "yes" or os.getenv("DOWNLOAD_VERIFIED") != "yes":
+                raise ValueError("Confirm stock, old orders and download before live mode")
+        return cfg
+
+
+class Store:
+    def __init__(self, cfg):
+        self.base = cfg.sb_url + "/rest/v1"
+        self.session = requests.Session()
+        self.session.headers.update({"apikey": cfg.sb_key, "Content-Type": "application/json"})
+        # Legacy JWT service_role keys require Authorization; new sb_secret keys
+        # are sent only through apikey, not as a bearer JWT.
+        if cfg.sb_key.startswith("eyJ"):
+            self.session.headers["Authorization"] = "Bearer " + cfg.sb_key
+
+    def request(self, method, path, **kwargs):
+        r = self.session.request(method, self.base + path, timeout=25, **kwargs)
+        if not r.ok:
+            # Do not log response bodies: they can contain license keys.
+            raise RuntimeError("Database HTTP " + str(r.status_code))
+        return r.json() if r.content else None
+
+    def delivered(self, order_id):
+        data = self.request("GET", "/nimi_funpay_deliveries", params={
+            "order_id": "eq." + order_id, "select": "delivered_at"})
+        return bool(data and data[0]["delivered_at"])
+
+    def reserve(self, order_id):
+        data = self.request("POST", "/rpc/nimi_reserve_funpay_key", json={"p_order_id": order_id})
+        if not data or len(data) != 1:
+            raise RuntimeError("Unexpected RPC response")
+        return data[0]
+
+    def mark_delivered(self, order_id):
+        self.request("PATCH", "/nimi_funpay_deliveries", params={"order_id": "eq." + order_id},
+                     json={"delivered_at": datetime.now(timezone.utc).isoformat()})
+
+
+def download_link(base, key):
+    u = urlsplit(base)
+    params = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k != "key"]
+    params.append(("key", key))
+    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(params), u.fragment))
+
+
+def process(acc, store, cfg, short):
+    if short.id in cfg.skipped or short.status != enums.OrderStatuses.PAID:
+        return
+    if not cfg.dry and store.delivered(short.id):
+        return
+    order = acc.get_order(short.id)
+    if order.status != enums.OrderStatuses.PAID or order.seller_id != acc.id:
+        return
+    if order.buyer_id != short.buyer_id:
+        raise RuntimeError("Buyer identity mismatch")
+    title = (order.short_description or "").strip()
+    category = getattr(order.subcategory, "id", None)
+    if cfg.dry:
+        log.info("PREVIEW order=%s title=%s subcategory=%s quantity=%s",
+                 short.id, json.dumps(title, ensure_ascii=False), category, short.amount)
+        return
+    if title != cfg.title or category != cfg.category:
+        return
+    if short.amount != 1:
+        log.warning("MANUAL order=%s: quantity is not 1; no key reserved", short.id)
+        return
+    chat = acc.get_chat_by_name(order.buyer_username, True)
+    if chat is None or chat.name != order.buyer_username:
+        raise RuntimeError("Buyer chat unavailable")
+    allocation = store.reserve(short.id)
+    if allocation["already_delivered"]:
+        return
+    key = allocation["license_key"]
+    text = (f"Спасибо за покупку! Заказ #{short.id}\n\n"
+            f"Ваш ключ Premium: {key}\n\n"
+            f"Скачать NimiClean:\n{download_link(cfg.download, key)}\n\n"
+            "Запустите программу и введите ключ. Ключ привязывается к ПК при первой активации.\n"
+            "Если возникнут проблемы, напишите в этот чат.")
+    acc.send_message(chat.id, text)
+    store.mark_delivered(short.id)
+    log.info("DELIVERED order=%s", short.id)
+
+
+def scan(acc, store, cfg):
+    cursor = None
+    seen = set()
+    had_error = False
+    for _ in range(100):
+        cursor_next, orders = acc.get_sells(start_from=cursor, include_paid=True,
+                                           include_closed=False, include_refunded=False,
+                                           state="paid")
+        for short in orders:
+            try:
+                process(acc, store, cfg, short)
+            except Exception as exc:
+                # Type only: third-party exceptions may contain cookies/keys.
+                log.error("ORDER_ERROR order=%s type=%s; inspect stock/config/network",
+                          short.id, type(exc).__name__)
+                had_error = True
+        if not cursor_next:
+            if had_error:
+                raise RuntimeError("One or more orders need attention")
+            return
+        if cursor_next in seen:
+            raise RuntimeError("Pagination repeated")
+        seen.add(cursor_next)
+        cursor = cursor_next
+    raise RuntimeError("Pagination limit: manual review needed")
+
+
+def worker(cfg):
+    store = Store(cfg) if not cfg.dry else None
+    acc = None
+    while True:
+        try:
+            if acc is None:
+                acc = Account(cfg.golden, requests_timeout=25).get()
+                log.info("Connected to FunPay; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+            scan(acc, store, cfg)
+            state["last_success"] = time.monotonic()
+        except Exception as exc:
+            log.error("WORKER_ERROR type=%s; retry on next poll", type(exc).__name__)
+            acc = None
+        time.sleep(cfg.interval)
+
+
+@app.get("/")
+@app.get("/health")
+def health():
+    recent = bool(state["last_success"] and time.monotonic() - state["last_success"] < 600)
+    return jsonify(status="ok" if recent else "starting_or_degraded"), 200 if recent else 503
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cfg = Config.load()
+    threading.Thread(target=worker, args=(cfg,), daemon=True).start()
+    serve(app, host="0.0.0.0", port=int(os.getenv("PORT", "10000")), threads=4)
