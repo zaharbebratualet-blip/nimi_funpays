@@ -13,7 +13,8 @@ from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 import requests
 from flask import Flask, jsonify
 from waitress import serve
-from FunPayAPI import Account, Runner, enums, exceptions
+from FunPayAPI import Account, Runner, enums, exceptions, types
+from bs4 import BeautifulSoup
 
 log = logging.getLogger("nimi")
 app = Flask(__name__)
@@ -100,6 +101,65 @@ class CookieSessionAccount(Account):
         self.http_session.cookies.set("golden_key", self.golden_key,
                                       domain="funpay.com", path="/")
         self._logged_cookie_names = set()
+
+    def _Account__parse_messages(self, json_messages, chat_id,
+                                 interlocutor_id=None, interlocutor_username=None,
+                                 from_id=0):
+        # Override the exact private method used by the pinned FunPayAPI.
+        # Author identity comes from the server JSON, never from message text.
+        if not isinstance(json_messages, list):
+            raise TypeError("Unexpected message list shape")
+        messages = []
+        names = {self.id: self.username, 0: "FunPay"}
+        if interlocutor_id is not None:
+            names[interlocutor_id] = interlocutor_username
+        for raw in json_messages:
+            if not isinstance(raw, dict):
+                raise TypeError("Unexpected message shape")
+            try:
+                message_id = int(raw["id"])
+                author_id = int(raw["author"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Invalid server message identity") from None
+            if message_id < from_id:
+                continue
+            html = raw.get("html") or ""
+            if not isinstance(html, str):
+                raise TypeError("Unexpected message HTML type")
+            doc = BeautifulSoup(html, "html.parser")
+            author_node = doc.select_one(".media-user-name")
+            badge = None
+            if author_node is not None:
+                name_node = author_node.find("a")
+                if name_node is not None:
+                    names[author_id] = name_node.get_text(strip=True)
+                badge_node = author_node.select_one(".badge, .label, .chat-author-badge")
+                if badge_node is not None:
+                    badge = badge_node.get_text(strip=True) or None
+            image_node = doc.select_one("a.chat-img-link")
+            image_link = image_node.get("href") if image_node is not None else None
+            if author_id == 0:
+                body = doc.select_one(".alert, .message-text, .chat-message-text")
+            else:
+                # Do not require a DIV: text may be inside a SPAN/other element.
+                body = doc.select_one(".message-text, .chat-message-text, [data-role='message-text']")
+            text = body.get_text() if body is not None else ""
+            if body is None and not image_link and author_id != 0:
+                log.warning("CHAT_MESSAGE_UNSUPPORTED id=%s; no recognizable text or image", message_id)
+            by_bot = False
+            marker = self.bot_character
+            if text and marker and text.startswith(marker):
+                text = text[len(marker):]
+                by_bot = True
+            # Always use a string, even for images: the old Runner slices .text.
+            message = types.Message(message_id, text, chat_id, interlocutor_username,
+                                    names.get(author_id), author_id, html, image_link,
+                                    determine_msg_type=False)
+            message.by_bot = by_bot
+            message.badge = badge
+            message.type = enums.MessageTypes.NON_SYSTEM if author_id != 0 else message.get_message_type()
+            messages.append(message)
+        return messages
 
     def get_chats_histories(self, chats_data):
         try:
@@ -291,7 +351,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-CHAT-TRACE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-PARSER-FIX mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             phase = "scan"
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
@@ -311,6 +371,8 @@ def handle_greeting(acc, store, cfg, message):
             or not str(getattr(message, "chat_id", "")).isdigit()
             or int(message.chat_id) <= 0
             or type(getattr(message, "id", None)) is not int or message.id <= 0):
+        return
+    if not getattr(message, "text", "") and not getattr(message, "image_link", None):
         return
     if cfg.dry:
         log.info("GREETING_PREVIEW chat=%s; nothing sent", message.chat_id)
