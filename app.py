@@ -223,7 +223,25 @@ class Store:
     def request(self, method, path, **kwargs):
         r = self.session.request(method, self.base + path, timeout=25, **kwargs)
         if not r.ok:
-            # Do not log response bodies: they can contain license keys.
+            # Log only HTTP status and a validated PostgreSQL/PostgREST code.
+            # No response message/body, URL, API key or request payload.
+            db_code = "unknown"
+            try:
+                obj = r.json()
+                candidate = obj.get("code") if isinstance(obj, dict) else None
+                if isinstance(candidate, str) and re.fullmatch(r"[A-Z0-9_]{1,32}", candidate):
+                    db_code = candidate
+            except (ValueError, TypeError):
+                pass
+            operation = {
+                "/rpc/nimi_claim_funpay_greeting": "claim_greeting",
+                "/nimi_funpay_greetings": "greeting_status",
+                "/rpc/nimi_reserve_funpay_keys": "reserve_keys",
+                "/nimi_funpay_deliveries": "order_status",
+                "/nimi_funpay_delivery_items": "item_status",
+            }.get(path, "other")
+            log.error("DATABASE_ERROR http=%s code=%s operation=%s",
+                      r.status_code, db_code, operation)
             raise RuntimeError("Database HTTP " + str(r.status_code))
         return r.json() if r.content else None
 
@@ -261,6 +279,28 @@ class Store:
     def mark_delivered(self, order_id):
         self.request("PATCH", "/nimi_funpay_deliveries", params={"order_id": "eq." + order_id},
                      json={"delivered_at": datetime.now(timezone.utc).isoformat()})
+
+
+def check_greeting_database(cfg):
+    # Our SQL validates these invalid arguments before any INSERT. Expected
+    # P0001/INVALID_GREETING_EVENT proves the RPC is reachable with this key.
+    store = Store(cfg)
+    try:
+        r = store.session.post(store.base + "/rpc/nimi_claim_funpay_greeting",
+                               json={"p_chat_id": "", "p_message_id": 0}, timeout=25)
+        try:
+            obj = r.json()
+        except ValueError:
+            obj = {}
+        if (isinstance(obj, dict) and obj.get("code") == "P0001"
+                and obj.get("message") == "INVALID_GREETING_EVENT"):
+            log.info("DATABASE_CHECK_OK greeting_rpc_accessible; no greeting reserved")
+            return
+        candidate = obj.get("code") if isinstance(obj, dict) else None
+        code = candidate if isinstance(candidate, str) and re.fullmatch(r"[A-Z0-9_]{1,32}", candidate) else "unknown"
+        log.error("DATABASE_CHECK_FAILED http=%s code=%s", r.status_code, code)
+    except Exception as exc:
+        log.error("DATABASE_CHECK_FAILED type=%s", type(exc).__name__)
 
 
 def download_link(base, key):
@@ -356,7 +396,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-LAST-MESSAGE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-DB-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             phase = "scan"
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
@@ -514,6 +554,8 @@ def health():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config.load()
+    if cfg.dry and cfg.sb_url and cfg.sb_key:
+        threading.Thread(target=check_greeting_database, args=(cfg,), daemon=True).start()
     threading.Thread(target=worker, args=(cfg,), daemon=True).start()
     if os.getenv("GREETING_ENABLED", "false").lower() == "true":
         threading.Thread(target=greeting_worker, args=(cfg,), daemon=True).start()
