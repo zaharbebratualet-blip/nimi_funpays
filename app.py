@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import traceback
 import threading
 import time
 from dataclasses import dataclass
@@ -61,6 +62,29 @@ class Config:
             if os.getenv("LIVE_STOCK_CONFIRMED") != "yes" or os.getenv("DOWNLOAD_VERIFIED") != "yes":
                 raise ValueError("Confirm stock, old orders and download before live mode")
         return cfg
+
+
+def log_safe_failure(label, exc, phase):
+    response = getattr(exc, "response", None)
+    request = getattr(response, "request", None)
+    path = urlsplit(getattr(request, "url", "") or "").path
+    if path in ("", "/"):
+        endpoint = "home_or_unknown"
+    elif path.startswith("/orders/trade"):
+        endpoint = "sales_list"
+    elif path.startswith("/orders/"):
+        endpoint = "order_details"
+    elif path.startswith("/runner"):
+        endpoint = "runner"
+    elif path.startswith("/chat"):
+        endpoint = "chat"
+    else:
+        endpoint = "other"
+    # Frame metadata only: NO exception text, locals, source code or response.
+    frames = traceback.extract_tb(exc.__traceback__)
+    trace = " > ".join(f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in frames[-8:])
+    log.error("SAFE_TRACE label=%s phase=%s type=%s http=%s endpoint=%s frames=%s",
+              label, phase, type(exc).__name__, getattr(response, "status_code", None), endpoint, trace)
 
 
 class CookieSessionAccount(Account):
@@ -235,6 +259,7 @@ def scan(acc, store, cfg):
                 process(acc, store, cfg, short)
             except Exception as exc:
                 # Type only: third-party exceptions may contain cookies/keys.
+                log_safe_failure("order", exc, "process_order")
                 log.error("ORDER_ERROR order=%s type=%s; inspect stock/config/network",
                           short.id, type(exc).__name__)
                 had_error = True
@@ -253,13 +278,16 @@ def worker(cfg):
     store = Store(cfg) if not cfg.dry else None
     acc = None
     while True:
+        phase = "login" if acc is None else "scan"
         try:
             if acc is None:
                 acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-COOKIE-SESSION mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-TRACE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+            phase = "scan"
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
+            log_safe_failure("sales", exc, phase)
             log.error("WORKER_ERROR type=%s; retry on next poll", type(exc).__name__)
             acc = None
         time.sleep(cfg.interval)
@@ -346,6 +374,7 @@ def greeting_worker(cfg):
                     handle_greeting(acc, store, cfg, event.message)
         except Exception as exc:
             state["greeting_failed"] = True
+            log_safe_failure("greeting", exc, "listen")
             response = getattr(exc, "response", None)
             status = getattr(response, "status_code", None)
             request = getattr(response, "request", None)
