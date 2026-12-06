@@ -100,10 +100,9 @@ class Store:
 
 
 def download_link(base, key):
-    u = urlsplit(base)
-    params = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k != "key"]
-    params.append(("key", key))
-    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(params), u.fragment))
+    # Public download page: NEVER send the buyer's license key to file hosting.
+    # Licensing remains in Supabase and the application activation flow.
+    return base
 
 
 def process(acc, store, cfg, short):
@@ -191,7 +190,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-2 mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-2-PUBLIC-LINK mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
