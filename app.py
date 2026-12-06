@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -206,7 +207,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-RESPONSE-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-JSON-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -242,6 +243,43 @@ def handle_greeting(acc, store, cfg, message):
                   message.chat_id, type(exc).__name__)
 
 
+
+
+def safe_server_error(response, acc, cfg):
+    # Only standard error fields, not payloads, headers, account data or HTML.
+    try:
+        obj = response.json()
+    except Exception:
+        return "unavailable"
+    secrets = [cfg.golden, cfg.sb_key, getattr(acc, "csrf_token", ""),
+               getattr(acc, "phpsessid", "")]
+    def clean(value):
+        if isinstance(value, bool) or isinstance(value, int):
+            return value
+        if not isinstance(value, str):
+            return "[structured value omitted]"
+        for secret in secrets:
+            if secret:
+                value = value.replace(str(secret), "[REDACTED]")
+        if "<" in value or ">" in value:
+            return "[markup omitted]"
+        value = re.sub(r"https?://\S+", "[URL]", value)
+        value = re.sub(r"[\w.+-]+@[\w.-]+", "[EMAIL]", value)
+        value = re.sub(r"NIMI-[A-Za-z0-9-]+", "[LICENSE]", value, flags=re.I)
+        value = re.sub(r"[A-Za-z0-9_./+=-]{16,}", "[TOKEN]", value)
+        value = re.sub(r"\d{5,}", "[NUMBER]", value)
+        return value[:240]
+    if not isinstance(obj, dict):
+        return "non-object-json"
+    fields = {}
+    for key in ("error", "errors", "msg", "message", "code", "error_description", "detail"):
+        if key in obj:
+            value = obj[key]
+            if isinstance(value, dict):
+                fields[key] = {k: clean(value[k]) for k in ("code", "message", "msg", "error") if k in value}
+            else:
+                fields[key] = clean(value)
+    return json.dumps(fields, ensure_ascii=False) if fields else "no-standard-error-fields"
 
 
 def greeting_worker(cfg):
@@ -282,6 +320,7 @@ def greeting_worker(cfg):
                 if any(needle in body for needle in needles):
                     labels.append(label)
             kind = "json" if body.lstrip().startswith(("{", "[")) else "html" if "<html" in body or "<!doctype" in body else "text"
+            log.error("FUNPAY_SERVER_ERROR http=%s details=%s", status, safe_server_error(response, acc, cfg))
             log.error("GREETING_WORKER_ERROR type=%s http=%s method=%s endpoint=%s body_kind=%s hints=%s csrf_present=%s session_present=%s; retry in 60 seconds",
                       type(exc).__name__, status, method, endpoint, kind,
                       ",".join(labels) or "unclassified", bool(getattr(acc, "csrf_token", None)),
