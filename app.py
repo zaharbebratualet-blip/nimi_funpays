@@ -11,11 +11,16 @@ from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 import requests
 from flask import Flask, jsonify
 from waitress import serve
-from FunPayAPI import Account, enums
+from FunPayAPI import Account, Runner, enums
 
 log = logging.getLogger("nimi")
 app = Flask(__name__)
-state = {"last_success": 0.0}
+state = {"last_success": 0.0, "greeting_failed": False}
+GREETING_TEXT = (
+    "Привет! Здесь можно купить NimiClean.\n\n"
+    "После оплаты бот отправит ключ и ссылку на скачивание в чат заказа.\n\n"
+    "Если есть вопрос — напиши его здесь, продавец ответит, когда будет на связи."
+)
 
 
 @dataclass
@@ -73,6 +78,17 @@ class Store:
             # Do not log response bodies: they can contain license keys.
             raise RuntimeError("Database HTTP " + str(r.status_code))
         return r.json() if r.content else None
+
+    def claim_greeting(self, chat_id, message_id):
+        result = self.request("POST", "/rpc/nimi_claim_funpay_greeting", json={
+            "p_chat_id": str(chat_id), "p_message_id": message_id})
+        if type(result) is not bool:
+            raise RuntimeError("Unexpected greeting claim response")
+        return result
+
+    def mark_greeting_sent(self, chat_id):
+        self.request("PATCH", "/nimi_funpay_greetings", params={"chat_id": "eq." + str(chat_id)},
+                     json={"sent_at": datetime.now(timezone.utc).isoformat()})
 
     def delivered(self, order_id):
         data = self.request("GET", "/nimi_funpay_deliveries", params={
@@ -190,7 +206,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-2-PUBLIC-LINK mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-GREETING mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -199,15 +215,63 @@ def worker(cfg):
         time.sleep(cfg.interval)
 
 
+def handle_greeting(acc, store, cfg, message):
+    # System notices have author_id=0. Never trigger on our own messages,
+    # support badges, missing/invalid IDs or messages in the public chat.
+    author_id = getattr(message, "author_id", None)
+    if (type(author_id) is not int or author_id <= 0 or author_id == acc.id
+            or getattr(message, "by_bot", False) or getattr(message, "badge", None)
+            or not str(getattr(message, "chat_id", "")).isdigit()
+            or int(message.chat_id) <= 0
+            or type(getattr(message, "id", None)) is not int or message.id <= 0):
+        return
+    if cfg.dry:
+        log.info("GREETING_PREVIEW chat=%s; nothing sent", message.chat_id)
+        return
+    # Claim BEFORE sending: a restart or repeated event cannot spam the chat.
+    # A send failure/ambiguous outcome is deliberately NOT retried automatically.
+    if not store.claim_greeting(message.chat_id, message.id):
+        return
+    try:
+        acc.send_message(message.chat_id, GREETING_TEXT)
+        store.mark_greeting_sent(message.chat_id)
+        log.info("GREETING_SENT chat=%s", message.chat_id)
+    except Exception as exc:
+        state["greeting_failed"] = True
+        log.error("GREETING_UNCERTAIN chat=%s type=%s; manual review, no automatic resend",
+                  message.chat_id, type(exc).__name__)
+
+
+def greeting_worker(cfg):
+    store = Store(cfg) if not cfg.dry else None
+    while True:
+        try:
+            # Dedicated account/session: never share the sales worker's
+            # mutable requests session/Runner state across threads.
+            acc = Account(cfg.golden, requests_timeout=25).get()
+            runner = Runner(acc)
+            log.info("Greeting listener started; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+            for event in runner.listen(requests_delay=10, ignore_exceptions=False):
+                if event.type == enums.EventTypes.NEW_MESSAGE:
+                    handle_greeting(acc, store, cfg, event.message)
+        except Exception as exc:
+            state["greeting_failed"] = True
+            log.error("GREETING_WORKER_ERROR type=%s; retry in 60 seconds", type(exc).__name__)
+            time.sleep(60)
+
+
 @app.get("/")
 @app.get("/health")
 def health():
     recent = bool(state["last_success"] and time.monotonic() - state["last_success"] < 600)
-    return jsonify(status="ok" if recent else "starting_or_degraded"), 200 if recent else 503
+    return jsonify(status="ok" if recent else "starting_or_degraded",
+                   greeting_attention=state["greeting_failed"]), 200 if recent else 503
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config.load()
     threading.Thread(target=worker, args=(cfg,), daemon=True).start()
+    if os.getenv("GREETING_ENABLED", "false").lower() == "true":
+        threading.Thread(target=greeting_worker, args=(cfg,), daemon=True).start()
     serve(app, host="0.0.0.0", port=int(os.getenv("PORT", "10000")), threads=4)
