@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 import requests
 from flask import Flask, jsonify
 from waitress import serve
-from FunPayAPI import Account, Runner, enums
+from FunPayAPI import Account, Runner, enums, exceptions
 
 log = logging.getLogger("nimi")
 app = Flask(__name__)
@@ -61,6 +61,55 @@ class Config:
             if os.getenv("LIVE_STOCK_CONFIRMED") != "yes" or os.getenv("DOWNLOAD_VERIFIED") != "yes":
                 raise ValueError("Confirm stock, old orders and download before live mode")
         return cfg
+
+
+class CookieSessionAccount(Account):
+    """Keep ALL server-set cookies, including those set during redirects.
+
+    Original Account.method uses independent requests and a hand-written
+    Cookie header containing only golden_key and PHPSESSID.
+    A separate instance/session is owned by each worker thread.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.http_session = requests.Session()
+        self.http_session.cookies.set("golden_key", self.golden_key,
+                                      domain="funpay.com", path="/")
+        self._logged_cookie_names = set()
+
+    def method(self, request_method, api_method, headers, payload,
+               exclude_phpsessid=False, raise_not_200=False):
+        link = api_method if api_method.startswith("https://funpay.com") else "https://funpay.com/" + api_method
+        parsed = urlsplit(link)
+        if parsed.scheme != "https" or parsed.hostname != "funpay.com":
+            raise ValueError("Unexpected FunPay endpoint")
+        request_headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
+        if self.user_agent:
+            request_headers["user-agent"] = self.user_agent
+        if exclude_phpsessid:
+            for cookie in list(self.http_session.cookies):
+                if cookie.name == "PHPSESSID":
+                    self.http_session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+        response = self.http_session.request(
+            request_method, link, headers=request_headers, data=payload,
+            timeout=self.requests_timeout, proxies=self.proxy or {})
+        # requests.Session handles Set-Cookie from redirects and final response.
+        # Keep the parent Account's exposed PHP session value in sync.
+        for cookie in self.http_session.cookies:
+            if cookie.name == "PHPSESSID" and cookie.domain.lstrip(".") == "funpay.com":
+                self.phpsessid = cookie.value
+        names = {c.name for c in self.http_session.cookies}
+        if names != self._logged_cookie_names:
+            # Names only, never values; useful to confirm cookie persistence.
+            log.info("FUNPAY_COOKIE_STATE count=%s php_session=%s additional_cookies=%s",
+                     len(names), "PHPSESSID" in names,
+                     len(names - {"golden_key", "PHPSESSID"}))
+            self._logged_cookie_names = names
+        if response.status_code == 403:
+            raise exceptions.UnauthorizedError(response)
+        if response.status_code != 200 and raise_not_200:
+            raise exceptions.RequestFailedError(response)
+        return response
 
 
 class Store:
@@ -206,8 +255,8 @@ def worker(cfg):
     while True:
         try:
             if acc is None:
-                acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-JSON-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
+                log.info("Connected to FunPay; version=MULTI-3-COOKIE-SESSION mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -289,7 +338,7 @@ def greeting_worker(cfg):
         try:
             # Dedicated account/session: never share the sales worker's
             # mutable requests session/Runner state across threads.
-            acc = Account(cfg.golden, requests_timeout=25).get()
+            acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
             runner = Runner(acc)
             log.info("Greeting listener started; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             for event in runner.listen(requests_delay=10, ignore_exceptions=False):
