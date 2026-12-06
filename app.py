@@ -101,6 +101,15 @@ class CookieSessionAccount(Account):
                                       domain="funpay.com", path="/")
         self._logged_cookie_names = set()
 
+    def get_chats_histories(self, chats_data):
+        try:
+            return super().get_chats_histories(chats_data)
+        except Exception as exc:
+            # Runner suppresses the underlying exception; surface safe metadata
+            # before it retries. Do not emit raw third-party exception strings.
+            log_safe_failure("chat_history", exc, "parse_or_fetch_history")
+            raise RuntimeError("Chat history failed; see SAFE_TRACE") from None
+
     def method(self, request_method, api_method, headers, payload,
                exclude_phpsessid=False, raise_not_200=False):
         link = api_method if api_method.startswith("https://funpay.com") else "https://funpay.com/" + api_method
@@ -282,7 +291,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-TRACE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-CHAT-TRACE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             phase = "scan"
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
