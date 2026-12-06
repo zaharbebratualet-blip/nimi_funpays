@@ -79,11 +79,20 @@ class Store:
             "order_id": "eq." + order_id, "select": "delivered_at"})
         return bool(data and data[0]["delivered_at"])
 
-    def reserve(self, order_id):
-        data = self.request("POST", "/rpc/nimi_reserve_funpay_key", json={"p_order_id": order_id})
-        if not data or len(data) != 1:
+    def reserve(self, order_id, quantity):
+        data = self.request("POST", "/rpc/nimi_reserve_funpay_keys", json={
+            "p_order_id": order_id, "p_quantity": quantity})
+        if not isinstance(data, list) or len(data) != quantity:
             raise RuntimeError("Unexpected RPC response")
-        return data[0]
+        data.sort(key=lambda row: row["item_position"])
+        if [row["item_position"] for row in data] != list(range(1, quantity + 1)):
+            raise RuntimeError("Unexpected positions")
+        return data
+
+    def mark_item_delivered(self, order_id, position):
+        self.request("PATCH", "/nimi_funpay_delivery_items", params={
+            "order_id": "eq." + order_id, "position": "eq." + str(position)},
+            json={"delivered_at": datetime.now(timezone.utc).isoformat()})
 
     def mark_delivered(self, order_id):
         self.request("PATCH", "/nimi_funpay_deliveries", params={"order_id": "eq." + order_id},
@@ -115,24 +124,37 @@ def process(acc, store, cfg, short):
         return
     if title != cfg.title or category != cfg.category:
         return
-    if short.amount != 1:
-        log.warning("MANUAL order=%s: quantity is not 1; no key reserved", short.id)
-        return
+    quantity = short.amount
+    if type(quantity) is not int or not 1 <= quantity <= 56:
+        raise RuntimeError("Quantity outside supported range 1..56")
     chat = acc.get_chat_by_name(order.buyer_username, True)
     if chat is None or chat.name != order.buyer_username:
         raise RuntimeError("Buyer chat unavailable")
-    allocation = store.reserve(short.id)
-    if allocation["already_delivered"]:
-        return
-    key = allocation["license_key"]
-    text = (f"Спасибо за покупку! Заказ #{short.id}\n\n"
-            f"Ваш ключ Premium: {key}\n\n"
-            f"Скачать NimiClean:\n{download_link(cfg.download, key)}\n\n"
-            "Запустите программу и введите ключ. Ключ привязывается к ПК при первой активации.\n"
-            "Если возникнут проблемы, напишите в этот чат.")
-    acc.send_message(chat.id, text)
+    allocations = store.reserve(short.id, quantity)
+    for item in allocations:
+        if item["already_delivered"]:
+            continue
+        # Recheck refund/closure before each outbound message. There is still
+        # an unavoidable race between this check and the send on FunPay.
+        current = acc.get_order(short.id)
+        if (current.status != enums.OrderStatuses.PAID
+                or current.seller_id != acc.id or current.buyer_id != order.buyer_id):
+            raise RuntimeError("Order changed during delivery; manual review required")
+        position = item["item_position"]
+        key = item["license_key"]
+        text = (f"Спасибо за покупку NimiClean! Заказ #{short.id}\n"
+                f"Ключ {position} из {quantity}: {key}\n\n"
+                f"Скачать NimiClean:\n{download_link(cfg.download, key)}\n\n"
+                "Запустите программу и введите ключ. Лицензия навсегда для одного ПК. "
+                "Ключ привязывается при первой активации.\n"
+                "Если возникнут проблемы, напишите в этот чат.")
+        acc.send_message(chat.id, text)
+        store.mark_item_delivered(short.id, position)
+        log.info("ITEM_DELIVERED order=%s position=%s total=%s", short.id, position, quantity)
+        # Pace large orders; avoid a burst of dozens of messages.
+        time.sleep(3)
     store.mark_delivered(short.id)
-    log.info("DELIVERED order=%s", short.id)
+    log.info("DELIVERED order=%s quantity=%s", short.id, quantity)
 
 
 def scan(acc, store, cfg):
@@ -169,7 +191,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-2 mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
