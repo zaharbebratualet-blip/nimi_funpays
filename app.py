@@ -15,6 +15,7 @@ from flask import Flask, jsonify
 from waitress import serve
 from FunPayAPI import Account, Runner, enums, exceptions, types
 from bs4 import BeautifulSoup
+from FunPayAPI.updater.events import NewMessageEvent, MessageEventsStack
 
 log = logging.getLogger("nimi")
 app = Flask(__name__)
@@ -144,8 +145,12 @@ class CookieSessionAccount(Account):
                 # Do not require a DIV: text may be inside a SPAN/other element.
                 body = doc.select_one(".message-text, .chat-message-text, [data-role='message-text']")
             text = body.get_text() if body is not None else ""
-            if body is None and not image_link and author_id != 0:
-                log.warning("CHAT_MESSAGE_UNSUPPORTED id=%s; no recognizable text or image", message_id)
+            if body is None:
+                # Some server messages contain only an HTML fragment, without
+                # the old .message-text wrapper. Content is never logged.
+                for node in doc.select("script, style"):
+                    node.decompose()
+                text = doc.get_text(" ", strip=True)
             by_bot = False
             marker = self.bot_character
             if text and marker and text.startswith(marker):
@@ -351,7 +356,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-PARSER-FIX mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-LAST-MESSAGE mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             phase = "scan"
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
@@ -371,8 +376,6 @@ def handle_greeting(acc, store, cfg, message):
             or not str(getattr(message, "chat_id", "")).isdigit()
             or int(message.chat_id) <= 0
             or type(getattr(message, "id", None)) is not int or message.id <= 0):
-        return
-    if not getattr(message, "text", "") and not getattr(message, "image_link", None):
         return
     if cfg.dry:
         log.info("GREETING_PREVIEW chat=%s; nothing sent", message.chat_id)
@@ -430,6 +433,29 @@ def safe_server_error(response, acc, cfg):
     return json.dumps(fields, ensure_ascii=False) if fields else "no-standard-error-fields"
 
 
+class LastMessageGreetingRunner(Runner):
+    """Greeting-only runner: never replay whole chat history as new events."""
+    def generate_new_message_events(self, chats_data):
+        # Parent parse_chat_updates calls this only for CHANGED chats after
+        # the initial snapshot, not for all chats at startup.
+        histories = self.account.get_chats_histories(chats_data)
+        result = {}
+        for chat_id in chats_data:
+            messages = histories.get(chat_id) or histories.get(str(chat_id)) or []
+            if not messages:
+                continue
+            latest = max(messages, key=lambda m: m.id)
+            if latest.id <= self.last_messages_ids.get(chat_id, 0):
+                continue
+            self.last_messages_ids[chat_id] = latest.id
+            self.init_messages.pop(chat_id, None)
+            stack = MessageEventsStack()
+            event = NewMessageEvent("greeting-latest", latest, stack)
+            stack.add_events([event])
+            result[chat_id] = [event]
+        return result
+
+
 def greeting_worker(cfg):
     store = Store(cfg) if not cfg.dry else None
     acc = None
@@ -438,7 +464,7 @@ def greeting_worker(cfg):
             # Dedicated account/session: never share the sales worker's
             # mutable requests session/Runner state across threads.
             acc = CookieSessionAccount(cfg.golden, requests_timeout=25).get()
-            runner = Runner(acc)
+            runner = LastMessageGreetingRunner(acc, disabled_order_requests=True)
             log.info("Greeting listener started; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             for event in runner.listen(requests_delay=10, ignore_exceptions=False):
                 if event.type == enums.EventTypes.NEW_MESSAGE:
