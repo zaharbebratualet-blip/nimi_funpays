@@ -206,7 +206,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-GREETING-PROTOCOL mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-RESPONSE-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -242,31 +242,16 @@ def handle_greeting(acc, store, cfg, message):
                   message.chat_id, type(exc).__name__)
 
 
-class GreetingAccount(Account):
-    def method(self, request_method, api_method, headers, payload,
-               exclude_phpsessid=False, raise_not_200=False):
-        # Compatibility attempt: requests normally encodes Python False as
-        # capitalized "False", which is not JSON. FunPay's runner field is JSON.
-        fixed_payload = dict(payload) if isinstance(payload, dict) else payload
-        if (isinstance(fixed_payload, dict)
-                and isinstance(fixed_payload.get("request"), bool)):
-            fixed_payload["request"] = json.dumps(fixed_payload["request"])
-        fixed_headers = dict(headers)
-        if request_method.lower() == "post":
-            fixed_headers.setdefault("origin", "https://funpay.com")
-            fixed_headers.setdefault("referer", "https://funpay.com/chat/")
-        return super().method(request_method, api_method, fixed_headers, fixed_payload,
-                              exclude_phpsessid=exclude_phpsessid,
-                              raise_not_200=raise_not_200)
 
 
 def greeting_worker(cfg):
     store = Store(cfg) if not cfg.dry else None
+    acc = None
     while True:
         try:
             # Dedicated account/session: never share the sales worker's
             # mutable requests session/Runner state across threads.
-            acc = GreetingAccount(cfg.golden, requests_timeout=25).get()
+            acc = Account(cfg.golden, requests_timeout=25).get()
             runner = Runner(acc)
             log.info("Greeting listener started; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             for event in runner.listen(requests_delay=10, ignore_exceptions=False):
@@ -281,8 +266,26 @@ def greeting_worker(cfg):
             path = urlsplit(getattr(request, "url", "") or "").path
             # Do not expose URLs, query strings, cookies, payloads or HTML.
             endpoint = "runner" if path == "/runner/" else "chat" if path.startswith("/chat/") else "other"
-            log.error("GREETING_WORKER_ERROR type=%s http=%s method=%s endpoint=%s; retry in 60 seconds",
-                      type(exc).__name__, status, method, endpoint)
+            # Only fixed diagnostic labels are emitted. Never print raw response
+            # bodies, request payloads, headers, cookies or exception strings.
+            body = (getattr(response, "text", "") or "")[:32768].lower()
+            labels = []
+            for label, needles in {
+                "csrf": ("csrf", "cross-site", "cross site"),
+                "session": ("session", "сесси"),
+                "auth": ("unauthor", "not logged", "авториза"),
+                "request_format": ("invalid request", "bad request", "malformed", "некорректн"),
+                "token": ("token", "токен"),
+                "rate_limit": ("too many", "rate limit", "слишком част"),
+                "challenge": ("captcha", "challenge-platform", "just a moment"),
+            }.items():
+                if any(needle in body for needle in needles):
+                    labels.append(label)
+            kind = "json" if body.lstrip().startswith(("{", "[")) else "html" if "<html" in body or "<!doctype" in body else "text"
+            log.error("GREETING_WORKER_ERROR type=%s http=%s method=%s endpoint=%s body_kind=%s hints=%s csrf_present=%s session_present=%s; retry in 60 seconds",
+                      type(exc).__name__, status, method, endpoint, kind,
+                      ",".join(labels) or "unclassified", bool(getattr(acc, "csrf_token", None)),
+                      bool(getattr(acc, "phpsessid", None)))
             time.sleep(60)
 
 
