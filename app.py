@@ -206,7 +206,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-GREETING-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-GREETING-PROTOCOL mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -242,13 +242,31 @@ def handle_greeting(acc, store, cfg, message):
                   message.chat_id, type(exc).__name__)
 
 
+class GreetingAccount(Account):
+    def method(self, request_method, api_method, headers, payload,
+               exclude_phpsessid=False, raise_not_200=False):
+        # Compatibility attempt: requests normally encodes Python False as
+        # capitalized "False", which is not JSON. FunPay's runner field is JSON.
+        fixed_payload = dict(payload) if isinstance(payload, dict) else payload
+        if (isinstance(fixed_payload, dict)
+                and isinstance(fixed_payload.get("request"), bool)):
+            fixed_payload["request"] = json.dumps(fixed_payload["request"])
+        fixed_headers = dict(headers)
+        if request_method.lower() == "post":
+            fixed_headers.setdefault("origin", "https://funpay.com")
+            fixed_headers.setdefault("referer", "https://funpay.com/chat/")
+        return super().method(request_method, api_method, fixed_headers, fixed_payload,
+                              exclude_phpsessid=exclude_phpsessid,
+                              raise_not_200=raise_not_200)
+
+
 def greeting_worker(cfg):
     store = Store(cfg) if not cfg.dry else None
     while True:
         try:
             # Dedicated account/session: never share the sales worker's
             # mutable requests session/Runner state across threads.
-            acc = Account(cfg.golden, requests_timeout=25).get()
+            acc = GreetingAccount(cfg.golden, requests_timeout=25).get()
             runner = Runner(acc)
             log.info("Greeting listener started; mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             for event in runner.listen(requests_delay=10, ignore_exceptions=False):
