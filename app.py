@@ -206,7 +206,7 @@ def worker(cfg):
         try:
             if acc is None:
                 acc = Account(cfg.golden, requests_timeout=25).get()
-                log.info("Connected to FunPay; version=MULTI-3-GREETING mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
+                log.info("Connected to FunPay; version=MULTI-3-GREETING-DIAG mode=%s", "DRY_RUN" if cfg.dry else "LIVE")
             scan(acc, store, cfg)
             state["last_success"] = time.monotonic()
         except Exception as exc:
@@ -256,7 +256,15 @@ def greeting_worker(cfg):
                     handle_greeting(acc, store, cfg, event.message)
         except Exception as exc:
             state["greeting_failed"] = True
-            log.error("GREETING_WORKER_ERROR type=%s; retry in 60 seconds", type(exc).__name__)
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            request = getattr(response, "request", None)
+            method = getattr(request, "method", None)
+            path = urlsplit(getattr(request, "url", "") or "").path
+            # Do not expose URLs, query strings, cookies, payloads or HTML.
+            endpoint = "runner" if path == "/runner/" else "chat" if path.startswith("/chat/") else "other"
+            log.error("GREETING_WORKER_ERROR type=%s http=%s method=%s endpoint=%s; retry in 60 seconds",
+                      type(exc).__name__, status, method, endpoint)
             time.sleep(60)
 
 
